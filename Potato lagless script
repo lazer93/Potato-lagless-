@@ -1,13 +1,13 @@
 --[[
-	POTATO GRAPHICS v2.3 — MOBILE + PC
-	- Small draggable toggle button sits top-right below the safe inset, says Open / Close.
-	- Panel is wider and shorter, centered on screen, glass-transparent with falling potatoes clipped inside.
-	- Loading screen finishes the instant its fill completes — panel is already live behind it.
-	- Tabs: Home / Custom / Tools / Network / Info
-	- Auto-Pick tests presets and keeps the lightest one that reaches your target FPS.
-	- Add the attribute  PotatoIgnore = true  to any instance to exclude it.
-	- Settings saved via writefile/readfile when the environment supports it.
-	- No network calls. No webhook. No telemetry.
+	POTATO GRAPHICS v2.4 — MOBILE + PC
+	- Original Potato Graphics presets restored: Ultra Potato, Potato, Low, Balanced, Custom.
+	- Orange theme across loading text, GUI, and toggle button.
+	- Toggle button top-right, smaller, lower, Open / Close.
+	- Toggle only drags when your finger actually moves > 10px starting ON the button.
+	- Panel opens centered, drags by the title bar (mouse or touch).
+	- Loading screen lasts until its fill tween completes, then panel is already live.
+	- Falling potatoes clipped inside loading screen and panel.
+	- Add PotatoIgnore = true attribute to any instance to exclude it.
 ]]
 
 local Players = game:GetService("Players")
@@ -23,15 +23,14 @@ local terrain = workspace:FindFirstChildOfClass("Terrain")
 
 local TEST_SECONDS = 10
 local PANEL_W = 420
-local MENU_H = 420
+local MENU_H = 440
 local TITLE_H = 48
 local TAB_H = 34
 local FOOT_H = 54
 local GRAPH_N = 64
 local CONFIG_FILE = "PotatoGraphics.json"
-local VERSION = "2.3"
-
-local LOAD_FILL_TIME = 3.2
+local VERSION = "2.4"
+local LOAD_FILL_TIME = 3.0
 
 if _G.PotatoGraphicsCleanup then
 	pcall(_G.PotatoGraphicsCleanup)
@@ -44,7 +43,7 @@ if oldGui then
 end
 
 ----------------------------------------------------------------
--- Data
+-- Data (original Potato Graphics presets)
 ----------------------------------------------------------------
 
 local PRESETS = {
@@ -534,21 +533,21 @@ local function measure(seconds)
 end
 
 ----------------------------------------------------------------
--- Theme
+-- Theme (orange across the board)
 ----------------------------------------------------------------
 
-local BACK   = Color3.fromRGB(15, 17, 26)
-local PANEL  = Color3.fromRGB(28, 30, 44)
-local BUTTON = Color3.fromRGB(42, 45, 62)
-local HOVER  = Color3.fromRGB(64, 68, 92)
-local ACCENT = Color3.fromRGB(130, 220, 200)
-local EDGE   = Color3.fromRGB(150, 130, 255)
-local TEXT   = Color3.fromRGB(240, 242, 250)
-local DIM    = Color3.fromRGB(176, 180, 200)
-local GOOD   = Color3.fromRGB(120, 220, 150)
-local BAD    = Color3.fromRGB(232, 92, 110)
+local BACK   = Color3.fromRGB(16, 14, 10)
+local PANEL  = Color3.fromRGB(34, 26, 16)
+local BUTTON = Color3.fromRGB(52, 40, 24)
+local HOVER  = Color3.fromRGB(78, 60, 36)
+local ACCENT = Color3.fromRGB(255, 166, 75)
+local EDGE   = Color3.fromRGB(255, 140, 60)
+local TEXT   = Color3.fromRGB(248, 244, 236)
+local DIM    = Color3.fromRGB(196, 184, 166)
+local GOOD   = Color3.fromRGB(122, 222, 150)
+local BAD    = Color3.fromRGB(240, 96, 112)
 
-local PANEL_BG_TRANSPARENCY = 0.55
+local PANEL_BG_TRANSPARENCY = 0.45
 
 local POTATO_EMOJI = "🥔"
 
@@ -628,6 +627,8 @@ local function reclamp(object)
 	object.Position = clampToScreen(object, p.X, p.Y)
 end
 
+-- Drag that only starts moving after the pointer moves > 10px.
+-- A tap (even slightly off-center) never moves the target.
 local function makeDraggable(handle, target)
 	local state = { dragging = false, moved = false }
 	local dragInput, dragStart, startPosition
@@ -659,14 +660,13 @@ local function makeDraggable(handle, target)
 
 		local delta = flat(input.Position) - dragStart
 
-		if delta.Magnitude > 8 then
+		if not state.moved then
+			if delta.Magnitude <= 10 then return end
 			state.moved = true
 		end
 
-		if state.moved then
-			local goal = startPosition + delta
-			target.Position = clampToScreen(target, goal.X, goal.Y)
-		end
+		local goal = startPosition + delta
+		target.Position = clampToScreen(target, goal.X, goal.Y)
 	end)
 
 	bind(UserInputService.InputEnded, function(input)
@@ -685,7 +685,7 @@ local function makeDraggable(handle, target)
 end
 
 ----------------------------------------------------------------
--- Falling potato effect (clipped inside the given container)
+-- Falling potato effect (clipped inside container)
 ----------------------------------------------------------------
 
 local function makeFallingPotatoes(container, opts)
@@ -803,12 +803,12 @@ end
 local loadingTitle = make("TextLabel", {
 	Text = "POTATO GRAPHICS",
 	TextColor3 = ACCENT,
-	TextSize = 32,
+	TextSize = 34,
 	Font = Enum.Font.GothamBlack,
 	BackgroundTransparency = 1,
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.new(0.5, 0, 0.44, 0),
-	Size = UDim2.new(1, -40, 0, 46),
+	Size = UDim2.new(1, -40, 0, 48),
 	TextXAlignment = Enum.TextXAlignment.Center,
 	ZIndex = 110,
 }, loading)
@@ -821,7 +821,7 @@ local loadingBar = make("Frame", {
 	ZIndex = 110,
 }, loading)
 corner(loadingBar, 6)
-stroke(loadingBar, EDGE, 0.75, 1)
+stroke(loadingBar, ACCENT, 0.5, 1)
 
 local loadingFill = make("Frame", {
 	BackgroundColor3 = ACCENT,
@@ -832,8 +832,8 @@ corner(loadingFill, 6)
 
 local loadingSubtitle = make("TextLabel", {
 	Text = "Loading...",
-	TextColor3 = DIM,
-	TextSize = 13,
+	TextColor3 = ACCENT,
+	TextSize = 14,
 	BackgroundTransparency = 1,
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.new(0.5, 0, 0.585, 0),
@@ -844,7 +844,7 @@ local loadingSubtitle = make("TextLabel", {
 
 local loadingCredits = make("TextLabel", {
 	Text = "credits to rovmb on discord for making this script",
-	TextColor3 = Color3.fromRGB(150, 154, 170),
+	TextColor3 = Color3.fromRGB(220, 170, 120),
 	TextSize = 11,
 	BackgroundTransparency = 1,
 	AnchorPoint = Vector2.new(0.5, 0.5),
@@ -855,30 +855,30 @@ local loadingCredits = make("TextLabel", {
 }, loading)
 
 ----------------------------------------------------------------
--- Toggle button (top-right, small, lowered, draggable, Open / Close)
+-- Toggle button (top-right, small, lower, orange, Open / Close)
 ----------------------------------------------------------------
 
 local toggleButton = make("TextButton", {
 	Name = "ToggleButton",
 	Text = "Open",
-	TextColor3 = ACCENT,
+	TextColor3 = Color3.fromRGB(255, 200, 130),
 	TextSize = 13,
 	Font = Enum.Font.GothamBold,
 	Size = UDim2.fromOffset(76, 34),
 	AnchorPoint = Vector2.new(1, 0),
 	Position = UDim2.new(1, -safeInset(), 0, safeInset() + 54),
-	BackgroundColor3 = PANEL,
-	BackgroundTransparency = 0.2,
+	BackgroundColor3 = Color3.fromRGB(255, 140, 60),
+	BackgroundTransparency = 0.05,
 	AutoButtonColor = false,
 	ZIndex = 60,
 }, gui)
 corner(toggleButton, 10)
-stroke(toggleButton, EDGE, 0.4, 1)
+stroke(toggleButton, Color3.fromRGB(255, 190, 120), 0.35, 1)
 
 local toggleDrag = makeDraggable(toggleButton, toggleButton)
 
 ----------------------------------------------------------------
--- Main panel (wide, short, centered, glass-transparent)
+-- Main panel (centered, wide, short, orange-tinted glass)
 ----------------------------------------------------------------
 
 local panel = make("Frame", {
@@ -893,7 +893,7 @@ local panel = make("Frame", {
 	ZIndex = 10,
 }, gui)
 corner(panel, 16)
-stroke(panel, EDGE, 0.55, 1)
+stroke(panel, ACCENT, 0.45, 1)
 
 local panelPotatoes = makeFallingPotatoes(panel, {
 	count = 18,
@@ -912,7 +912,7 @@ local titleBar = make("Frame", {
 	Name = "TitleBar",
 	Size = UDim2.new(1, 0, 0, TITLE_H),
 	BackgroundColor3 = PANEL,
-	BackgroundTransparency = 0.35,
+	BackgroundTransparency = 0.25,
 	Active = true,
 	ZIndex = 20,
 }, panel)
@@ -941,7 +941,7 @@ local close = make("TextButton", {
 	Text = "×",
 	Size = UDim2.fromOffset(36, 32),
 	Position = UDim2.new(1, -42, 0.5, -16),
-	BackgroundColor3 = Color3.fromRGB(120, 46, 56),
+	BackgroundColor3 = Color3.fromRGB(150, 60, 40),
 	TextSize = 19,
 	ZIndex = 21,
 }, titleBar)
@@ -1057,7 +1057,7 @@ local function row(page, class, text, height)
 		LayoutOrder = orders[page],
 		Size = UDim2.new(1, -5, 0, height or 38),
 		BackgroundColor3 = isLabel and BACK or BUTTON,
-		BackgroundTransparency = isLabel and 0.4 or 0.15,
+		BackgroundTransparency = isLabel and 0.35 or 0.1,
 		TextXAlignment = isLabel and Enum.TextXAlignment.Left or Enum.TextXAlignment.Center,
 		TextSize = 13,
 		ZIndex = 24,
@@ -1209,8 +1209,8 @@ saveNote.TextColor3 = DIM
 local net = pages.Network
 header(net, "NETWORK MONITOR")
 
-local NET_OFF = Color3.fromRGB(40, 78, 108)
-local NET_ON  = Color3.fromRGB(38, 118, 78)
+local NET_OFF = Color3.fromRGB(90, 62, 30)
+local NET_ON  = Color3.fromRGB(96, 140, 70)
 
 local internetEnabled = false
 local pingSum, pingCount, pingMax = 0, 0, 0
@@ -1623,9 +1623,6 @@ if config.autostart and type(config.preset) == "string"
 	choose(config.preset)
 end
 
--- Panel is built and functional underneath the loading screen from frame 0.
--- Loading fill tween doubles as the only delay; the instant it completes,
--- loading is destroyed and the panel is already there.
 task.spawn(function()
 	local fillTween = TweenService:Create(
 		loadingFill,
@@ -1634,8 +1631,7 @@ task.spawn(function()
 	)
 	fillTween:Play()
 	fillTween.Completed:Wait()
-
 	loading:Destroy()
 end)
 
-print("[POTATO GRAPHICS v2.3] Loaded. Tap Open (top-right) to begin.")
+print("[POTATO GRAPHICS v2.4] Loaded. Tap Open (top-right) to begin.")
