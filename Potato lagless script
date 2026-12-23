@@ -1,0 +1,1695 @@
+--[[
+	POTATO GRAPHICS v2.2 — MOBILE + PC
+	- Toggle button sits top-right, says Open, flips to Close.
+	- Toggle button and title bar drag with mouse OR touch.
+	- Full-screen loading screen with falling potatoes, slow fade-out.
+	- Transparent glass panel with falling potatoes clipped inside the GUI.
+	- Tabs: Home / Custom / Tools / Network / Info
+	- Auto-Pick tests presets and keeps the lightest one that reaches your target FPS.
+	- Live FPS graph, benchmark with 1% lows, full restore of every changed value.
+	- Add the attribute  PotatoIgnore = true  to any instance to exclude it.
+	- Settings saved via writefile/readfile when the environment supports it.
+	- No network calls. No webhook. No telemetry.
+]]
+
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local terrain = workspace:FindFirstChildOfClass("Terrain")
+
+local TEST_SECONDS = 10
+local PANEL_W = 340
+local MENU_H = 560
+local TITLE_H = 56
+local TAB_H = 40
+local FOOT_H = 62
+local GRAPH_N = 48
+local CONFIG_FILE = "PotatoGraphics.json"
+local VERSION = "2.2"
+
+local LOAD_HOLD = 4.5
+local LOAD_FADE = 1.6
+
+if _G.PotatoGraphicsCleanup then
+	pcall(_G.PotatoGraphicsCleanup)
+	_G.PotatoGraphicsCleanup = nil
+end
+
+local oldGui = playerGui:FindFirstChild("PotatoGraphics")
+if oldGui then
+	oldGui:Destroy()
+end
+
+----------------------------------------------------------------
+-- Data
+----------------------------------------------------------------
+
+local PRESETS = {
+	["Ultra Potato"] = {
+		particles = 0, shadows = true, lighting = true, postfx = true,
+		water = true, fire = true, trails = true, beams = true,
+		materials = true, decals = true, castshadow = true,
+		fidelity = true, sky = true, deco = true, quality = 1,
+	},
+	["Potato"] = {
+		particles = 0.15, shadows = true, lighting = true, postfx = true,
+		water = true, fire = true, trails = true, beams = false,
+		materials = true, decals = false, castshadow = true,
+		fidelity = true, sky = true, deco = true, quality = 3,
+	},
+	["Low"] = {
+		particles = 0.4, shadows = true, lighting = false, postfx = true,
+		water = true, fire = false, trails = false, beams = false,
+		materials = false, decals = false, castshadow = true,
+		fidelity = true, sky = false, deco = false, quality = 5,
+	},
+	["Balanced"] = {
+		particles = 0.75, shadows = false, lighting = false, postfx = true,
+		water = false, fire = false, trails = false, beams = false,
+		materials = false, decals = false, castshadow = false,
+		fidelity = false, sky = false, deco = false, quality = 0,
+	},
+}
+
+local ORDER = { "Ultra Potato", "Potato", "Low", "Balanced", "Custom" }
+local AUTO_ORDER = { "Balanced", "Low", "Potato", "Ultra Potato" }
+
+local TOGGLES = {
+	{ "shadows", "Disable light shadows" },
+	{ "castshadow", "Parts don't cast shadows" },
+	{ "lighting", "Flat environment lighting" },
+	{ "postfx", "Disable post-processing" },
+	{ "sky", "Hide clouds and haze" },
+	{ "water", "Simple water" },
+	{ "deco", "Remove terrain grass" },
+	{ "fire", "Disable fire and smoke" },
+	{ "trails", "Disable trails" },
+	{ "beams", "Disable beams" },
+	{ "materials", "Smooth plastic materials" },
+	{ "fidelity", "Low mesh detail" },
+	{ "decals", "Hide decals and textures" },
+}
+
+local PARTS = {
+	Part = true, MeshPart = true, UnionOperation = true,
+	WedgePart = true, CornerWedgePart = true, TrussPart = true,
+	SpawnLocation = true, Seat = true, VehicleSeat = true,
+}
+
+local POST = {
+	BloomEffect = true, BlurEffect = true, SunRaysEffect = true,
+	DepthOfFieldEffect = true, ColorCorrectionEffect = true,
+}
+
+local FIRE = { Fire = true, Smoke = true, Sparkles = true }
+local LIGHTS = { PointLight = true, SpotLight = true, SurfaceLight = true }
+
+local PARTICLE_STEPS = { 0, 0.15, 0.4, 0.75, 1 }
+local QUALITY_STEPS = { 0, 1, 3, 5, 8 }
+local TARGET_STEPS = { 30, 45, 60, 90, 120 }
+local CAP_STEPS = { 0, 30, 45, 60, 120 }
+
+----------------------------------------------------------------
+-- State + saved config
+----------------------------------------------------------------
+
+local tracked = {}
+local connections = {}
+local generation = 0
+local activeName = nil
+local testing = false
+local affected = 0
+
+local custom = {}
+for key, value in pairs(PRESETS.Potato) do
+	custom[key] = value
+end
+
+local config = { preset = false, target = 60, cap = 0, autostart = false }
+
+local canSave = typeof(writefile) == "function"
+	and typeof(readfile) == "function"
+	and typeof(isfile) == "function"
+local canCap = typeof(setfpscap) == "function"
+
+local function encodeValue(v)
+	local t = type(v)
+	if t == "number" then
+		return tostring(v)
+	elseif t == "boolean" then
+		return v and "true" or "false"
+	elseif t == "string" then
+		return string.format("%q", v)
+	elseif t == "table" then
+		local parts = {}
+		for k, val in pairs(v) do
+			local key
+			if type(k) == "string" then
+				key = string.format("[%q]", k)
+			else
+				key = "[" .. tostring(k) .. "]"
+			end
+			table.insert(parts, key .. "=" .. encodeValue(val))
+		end
+		return "{" .. table.concat(parts, ",") .. "}"
+	end
+	return "nil"
+end
+
+local function decodeValue(str)
+	local fn = loadstring("return " .. str)
+	if not fn then return nil end
+	local ok, v = pcall(fn)
+	if ok then return v end
+	return nil
+end
+
+local function saveConfig()
+	if not canSave then return end
+	pcall(function()
+		writefile(CONFIG_FILE, encodeValue({ config = config, custom = custom }))
+	end)
+end
+
+local function loadConfig()
+	if not canSave then return end
+	pcall(function()
+		if not isfile(CONFIG_FILE) then return end
+		local data = decodeValue(readfile(CONFIG_FILE))
+		if type(data) ~= "table" then return end
+
+		if type(data.config) == "table" then
+			for key in pairs(config) do
+				if data.config[key] ~= nil then
+					config[key] = data.config[key]
+				end
+			end
+		end
+
+		if type(data.custom) == "table" then
+			for key in pairs(custom) do
+				if data.custom[key] ~= nil then
+					custom[key] = data.custom[key]
+				end
+			end
+		end
+	end)
+end
+
+loadConfig()
+
+----------------------------------------------------------------
+-- Change tracking
+----------------------------------------------------------------
+
+local function change(instance, property, transform, watch)
+	return pcall(function()
+		local list = tracked[instance]
+
+		if not list then
+			list = {}
+			tracked[instance] = list
+		end
+
+		for _, item in ipairs(list) do
+			if item.property == property then return end
+		end
+
+		local item = { property = property, original = instance[property] }
+
+		instance[property] = transform(item.original)
+		item.applied = instance[property]
+		table.insert(list, item)
+
+		if watch then
+			item.connection = instance:GetPropertyChangedSignal(property):Connect(function()
+				if item.busy then return end
+
+				local current = instance[property]
+
+				if current ~= item.applied then
+					item.original = current
+					item.busy = true
+
+					pcall(function()
+						instance[property] = transform(current)
+						item.applied = instance[property]
+					end)
+
+					item.busy = false
+				end
+			end)
+		end
+	end)
+end
+
+local function revert(instance)
+	local list = tracked[instance]
+	if not list then return end
+
+	tracked[instance] = nil
+
+	for i = #list, 1, -1 do
+		local item = list[i]
+
+		if item.connection then
+			item.connection:Disconnect()
+		end
+
+		pcall(function()
+			if instance[item.property] == item.applied then
+				instance[item.property] = item.original
+			end
+		end)
+	end
+end
+
+local function restore()
+	generation += 1
+	activeName = nil
+	affected = 0
+
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+
+	table.clear(connections)
+
+	local instances = {}
+	for instance in pairs(tracked) do
+		table.insert(instances, instance)
+	end
+
+	for _, instance in ipairs(instances) do
+		revert(instance)
+	end
+end
+
+----------------------------------------------------------------
+-- Optimiser
+----------------------------------------------------------------
+
+local function ignored(instance)
+	local current = instance
+
+	while current and current ~= game do
+		if current:GetAttribute("PotatoIgnore") then
+			return true
+		end
+		current = current.Parent
+	end
+
+	return false
+end
+
+local function inCharacter(instance)
+	local model = instance:FindFirstAncestorOfClass("Model")
+
+	while model do
+		if model:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+
+	return false
+end
+
+local function disable(instance)
+	change(instance, "Enabled", function()
+		return false
+	end, true)
+end
+
+local function optimisePart(instance, class, s)
+	if not (s.materials or s.castshadow or s.fidelity) then return end
+	if inCharacter(instance) then return end
+
+	if s.castshadow then
+		change(instance, "CastShadow", function()
+			return false
+		end)
+	end
+
+	if s.fidelity and class == "MeshPart" then
+		change(instance, "RenderFidelity", function()
+			return Enum.RenderFidelity.Performance
+		end)
+	end
+
+	if s.materials then
+		local ok, material = pcall(function()
+			return instance.Material
+		end)
+
+		if ok
+			and material ~= Enum.Material.Neon
+			and material ~= Enum.Material.ForceField
+			and material ~= Enum.Material.Glass then
+			change(instance, "Material", function()
+				return Enum.Material.SmoothPlastic
+			end)
+
+			change(instance, "Reflectance", function()
+				return 0
+			end)
+		end
+	end
+end
+
+local function optimise(instance, s)
+	if ignored(instance) then return end
+
+	local class = instance.ClassName
+
+	if class == "ParticleEmitter" then
+		if s.particles == 0 then
+			disable(instance)
+		elseif s.particles < 1 then
+			change(instance, "Rate", function(rate)
+				return rate * s.particles
+			end, true)
+		end
+	elseif FIRE[class] then
+		if s.fire then disable(instance) end
+	elseif class == "Trail" then
+		if s.trails then disable(instance) end
+	elseif class == "Beam" then
+		if s.beams then disable(instance) end
+	elseif POST[class] then
+		if s.postfx then disable(instance) end
+	elseif class == "Clouds" then
+		if s.sky then disable(instance) end
+	elseif class == "Atmosphere" then
+		if s.sky then
+			for _, property in ipairs({ "Density", "Haze", "Glare" }) do
+				change(instance, property, function()
+					return 0
+				end, true)
+			end
+		end
+	elseif LIGHTS[class] then
+		if s.shadows then
+			change(instance, "Shadows", function()
+				return false
+			end, true)
+		end
+	elseif PARTS[class] then
+		optimisePart(instance, class, s)
+	elseif class == "Decal" or class == "Texture" then
+		if s.decals and not inCharacter(instance) then
+			change(instance, "Transparency", function()
+				return 1
+			end)
+		end
+	end
+end
+
+local function countAffected()
+	local n = 0
+	for _ in pairs(tracked) do
+		n += 1
+	end
+	return n
+end
+
+local function apply(name)
+	restore()
+
+	local s = PRESETS[name] or custom
+	local mine = generation
+
+	activeName = name
+
+	if s.shadows then
+		change(Lighting, "GlobalShadows", function()
+			return false
+		end, true)
+	end
+
+	if s.lighting then
+		for _, property in ipairs({ "EnvironmentDiffuseScale", "EnvironmentSpecularScale" }) do
+			change(Lighting, property, function()
+				return 0
+			end, true)
+		end
+	end
+
+	if terrain then
+		if s.water then
+			for _, property in ipairs({ "WaterWaveSize", "WaterWaveSpeed", "WaterReflectance" }) do
+				change(terrain, property, function()
+					return 0
+				end, true)
+			end
+		end
+
+		if s.deco then
+			change(terrain, "Decoration", function()
+				return false
+			end)
+		end
+	end
+
+	if s.quality and s.quality > 0 then
+		pcall(function()
+			change(settings().Rendering, "QualityLevel", function()
+				return Enum.QualityLevel:FromValue(s.quality)
+			end)
+		end)
+	end
+
+	for _, root in ipairs({ workspace, Lighting }) do
+		table.insert(connections, root.DescendantAdded:Connect(function(instance)
+			if mine == generation then
+				optimise(instance, s)
+			end
+		end))
+
+		table.insert(connections, root.DescendantRemoving:Connect(function(instance)
+			task.defer(function()
+				if mine == generation
+					and not instance:IsDescendantOf(workspace)
+					and not instance:IsDescendantOf(Lighting) then
+					revert(instance)
+				end
+			end)
+		end))
+	end
+
+	local clock = os.clock()
+
+	for _, root in ipairs({ workspace, Lighting }) do
+		for _, instance in ipairs(root:GetDescendants()) do
+			if mine ~= generation then return end
+
+			optimise(instance, s)
+
+			if os.clock() - clock > 0.006 then
+				task.wait()
+				clock = os.clock()
+			end
+		end
+	end
+
+	if mine == generation then
+		affected = countAffected()
+	end
+end
+
+local function measure(seconds)
+	local frames = {}
+
+	local connection = RunService.RenderStepped:Connect(function(delta)
+		table.insert(frames, delta)
+	end)
+
+	task.wait(seconds)
+	connection:Disconnect()
+
+	if #frames == 0 then
+		return 0, 0
+	end
+
+	local total = 0
+	for _, delta in ipairs(frames) do
+		total += delta
+	end
+
+	table.sort(frames, function(a, b)
+		return a > b
+	end)
+
+	local count = math.max(1, math.floor(#frames / 100))
+	local slow = 0
+
+	for i = 1, count do
+		slow += frames[i]
+	end
+
+	return #frames / total, count / slow
+end
+
+----------------------------------------------------------------
+-- Theme + helpers
+----------------------------------------------------------------
+
+local BACK      = Color3.fromRGB(14, 16, 22)
+local PANEL     = Color3.fromRGB(24, 27, 36)
+local BUTTON    = Color3.fromRGB(36, 40, 52)
+local HOVER     = Color3.fromRGB(55, 60, 75)
+local ACCENT    = Color3.fromRGB(255, 166, 75)
+local TEXT      = Color3.fromRGB(238, 238, 242)
+local GOOD      = Color3.fromRGB(90, 200, 120)
+local BAD       = Color3.fromRGB(220, 80, 80)
+
+local PANEL_BG_TRANSPARENCY = 0.35
+local LOAD_BG_TRANSPARENCY  = 0
+
+local POTATO_EMOJI = "🥔"
+
+local globalConnections = {}
+
+local function bind(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(globalConnections, connection)
+	return connection
+end
+
+local function make(class, props, parent)
+	local object = Instance.new(class)
+
+	if object:IsA("GuiObject") then
+		object.BorderSizePixel = 0
+		object.BackgroundColor3 = BUTTON
+	end
+
+	if object:IsA("TextButton") or object:IsA("TextLabel") then
+		object.TextColor3 = TEXT
+		object.Font = Enum.Font.GothamMedium
+		object.TextSize = 13
+	end
+
+	for key, value in pairs(props) do
+		object[key] = value
+	end
+
+	object.Parent = parent
+	return object
+end
+
+local function corner(object, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 8)
+	c.Parent = object
+end
+
+local function stroke(object, color, transparency, thickness)
+	local s = Instance.new("UIStroke")
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Color = color or ACCENT
+	s.Transparency = transparency or 0.7
+	s.Thickness = thickness or 1
+	s.Parent = object
+end
+
+local function setColor(button, color)
+	button:SetAttribute("BaseColor", color)
+	button.BackgroundColor3 = color
+end
+
+local function viewport()
+	local camera = workspace.CurrentCamera
+	return camera and camera.ViewportSize or Vector2.new(1280, 720)
+end
+
+local function fullHeight()
+	local v = viewport()
+	return math.clamp(v.Y - 80, TITLE_H + 180, MENU_H)
+end
+
+local function safeInset()
+	local v = viewport()
+	return math.max(12, math.min(v.X, v.Y) * 0.02)
+end
+
+local function clampToScreen(object, x, y)
+	local v = viewport()
+	local size = object.AbsoluteSize
+	local pad = safeInset()
+
+	return UDim2.fromOffset(
+		math.clamp(x, pad, math.max(pad, v.X - size.X - pad)),
+		math.clamp(y, pad, math.max(pad, v.Y - size.Y - pad))
+	)
+end
+
+local function reclamp(object)
+	local p = object.AbsolutePosition
+	object.Position = clampToScreen(object, p.X, p.Y)
+end
+
+-- Mouse + touch drag.
+local function makeDraggable(handle, target)
+	local state = { dragging = false, moved = false }
+	local dragInput, dragStart, startPosition
+
+	local function flat(v3)
+		return Vector2.new(v3.X, v3.Y)
+	end
+
+	bind(handle.InputBegan, function(input)
+		local isMouse = input.UserInputType == Enum.UserInputType.MouseButton1
+		local isTouch = input.UserInputType == Enum.UserInputType.Touch
+
+		if isMouse or isTouch then
+			state.dragging = true
+			state.moved = false
+			dragStart = flat(input.Position)
+			startPosition = target.AbsolutePosition
+			dragInput = input
+		end
+	end)
+
+	bind(UserInputService.InputChanged, function(input)
+		if not state.dragging then return end
+
+		local matches = (input.UserInputType == Enum.UserInputType.MouseMovement and dragInput.UserInputType == Enum.UserInputType.MouseButton1)
+			or (input == dragInput)
+
+		if not matches then return end
+
+		local delta = flat(input.Position) - dragStart
+
+		if delta.Magnitude > 8 then
+			state.moved = true
+		end
+
+		if state.moved then
+			local goal = startPosition + delta
+			target.Position = clampToScreen(target, goal.X, goal.Y)
+		end
+	end)
+
+	bind(UserInputService.InputEnded, function(input)
+		if not state.dragging then return end
+
+		local matches = (input.UserInputType == Enum.UserInputType.MouseButton1 and dragInput.UserInputType == Enum.UserInputType.MouseButton1)
+			or (input == dragInput)
+
+		if matches then
+			state.dragging = false
+			dragInput = nil
+		end
+	end)
+
+	return state
+end
+
+----------------------------------------------------------------
+-- Falling potato effect (clipped inside the given frame)
+----------------------------------------------------------------
+
+local function makeFallingPotatoes(container, opts)
+	opts = opts or {}
+	local count      = opts.count or 18
+	local duration   = opts.duration or 5
+	local sizeRange  = opts.sizeRange or { 18, 46 }
+	local transparency = opts.transparency or 0.25
+	local emoji      = opts.emoji or POTATO_EMOJI
+
+	local holder = Instance.new("Frame")
+	holder.Name = "PotatoFx"
+	holder.BackgroundTransparency = 1
+	holder.BorderSizePixel = 0
+	holder.Size = UDim2.fromScale(1, 1)
+	holder.Position = UDim2.fromScale(0, 0)
+	holder.ClipsDescendants = true
+	holder.ZIndex = container.ZIndex + 1
+	holder.Parent = container
+
+	for i = 1, count do
+		local size = math.random(sizeRange[1], sizeRange[2])
+
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.BorderSizePixel = 0
+		label.Text = emoji
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = size
+		label.TextTransparency = transparency + math.random() * 0.15
+		label.TextColor3 = Color3.fromRGB(255, 255, 255)
+		label.Size = UDim2.fromOffset(size, size)
+		label.AnchorPoint = Vector2.new(0.5, 0.5)
+		label.Position = UDim2.new(
+			math.random(),
+			0,
+			-0.2 - math.random() * 0.8,
+			0
+		)
+		label.Rotation = math.random(-30, 30)
+		label.ZIndex = holder.ZIndex
+		label.Parent = holder
+
+		local spin = (math.random() < 0.5) and -1 or 1
+		local drift = math.random(-30, 30)
+
+		task.spawn(function()
+			while label.Parent do
+				local startClock = os.clock()
+				local startRot = label.Rotation
+				local startX = label.Position.X.Scale
+				local endX = startX + (drift / 1000)
+
+				TweenService:Create(
+					label,
+					TweenInfo.new(duration + math.random() * duration * 0.4, Enum.EasingStyle.Linear),
+					{
+						Position = UDim2.new(endX, 0, 1.2, 0),
+						Rotation = startRot + spin * 360,
+					}
+				):Play()
+
+				task.wait(duration + 0.5)
+
+				if not label.Parent then break end
+
+				label.Position = UDim2.new(
+					math.random(),
+					0,
+					-0.2 - math.random() * 0.4,
+					0
+				)
+				label.Rotation = math.random(-30, 30)
+			end
+		end)
+	end
+
+	return holder
+end
+
+----------------------------------------------------------------
+-- Loading screen
+----------------------------------------------------------------
+
+local gui = make("ScreenGui", {
+	Name = "PotatoGraphics",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	DisplayOrder = 50,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, playerGui)
+
+local loading = make("Frame", {
+	Name = "Loading",
+	BackgroundColor3 = BACK,
+	BackgroundTransparency = LOAD_BG_TRANSPARENCY,
+	Size = UDim2.fromScale(1, 1),
+	Position = UDim2.fromScale(0, 0),
+	ZIndex = 100,
+	ClipsDescendants = true,
+}, gui)
+
+local loadingPotatoes = makeFallingPotatoes(loading, {
+	count = 34,
+	duration = 6,
+	sizeRange = { 26, 64 },
+	transparency = 0.15,
+})
+loadingPotatoes.ZIndex = 101
+for _, child in ipairs(loadingPotatoes:GetChildren()) do
+	if child:IsA("TextLabel") then
+		child.ZIndex = 101
+	end
+end
+
+local loadingTitle = make("TextLabel", {
+	Text = "POTATO GRAPHICS",
+	TextColor3 = ACCENT,
+	TextSize = 34,
+	Font = Enum.Font.GothamBlack,
+	BackgroundTransparency = 1,
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.45, 0),
+	Size = UDim2.new(1, -40, 0, 48),
+	TextXAlignment = Enum.TextXAlignment.Center,
+	ZIndex = 110,
+}, loading)
+
+local loadingBar = make("Frame", {
+	BackgroundColor3 = PANEL,
+	Size = UDim2.new(0.55, 0, 0, 8),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.53, 0),
+	ZIndex = 110,
+}, loading)
+corner(loadingBar, 6)
+stroke(loadingBar, ACCENT, 0.75, 1)
+
+local loadingFill = make("Frame", {
+	BackgroundColor3 = ACCENT,
+	Size = UDim2.new(0, 0, 1, 0),
+	ZIndex = 111,
+}, loadingBar)
+corner(loadingFill, 6)
+
+local loadingSubtitle = make("TextLabel", {
+	Text = "Loading...",
+	TextColor3 = TEXT,
+	TextSize = 14,
+	BackgroundTransparency = 1,
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.60, 0),
+	Size = UDim2.new(1, -40, 0, 22),
+	TextXAlignment = Enum.TextXAlignment.Center,
+	ZIndex = 110,
+}, loading)
+
+local loadingCredits = make("TextLabel", {
+	Text = "credits to rovmb on discord for making this script",
+	TextColor3 = Color3.fromRGB(180, 184, 196),
+	TextSize = 12,
+	BackgroundTransparency = 1,
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.64, 0),
+	Size = UDim2.new(1, -40, 0, 20),
+	TextXAlignment = Enum.TextXAlignment.Center,
+	ZIndex = 110,
+}, loading)
+
+task.spawn(function()
+	local start = os.clock()
+	local fillTween = TweenService:Create(
+		loadingFill,
+		TweenInfo.new(LOAD_HOLD, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{ Size = UDim2.new(1, 0, 1, 0) }
+	)
+	fillTween:Play()
+
+	task.wait(LOAD_HOLD)
+
+	TweenService:Create(
+		loading,
+		TweenInfo.new(LOAD_FADE, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut),
+		{ BackgroundTransparency = 1 }
+	):Play()
+
+	TweenService:Create(loadingPotatoes, TweenInfo.new(LOAD_FADE), { BackgroundTransparency = 1 }):Play()
+	for _, child in ipairs(loadingPotatoes:GetChildren()) do
+		if child:IsA("TextLabel") then
+			TweenService:Create(child, TweenInfo.new(LOAD_FADE), { TextTransparency = 1 }):Play()
+		end
+	end
+
+	TweenService:Create(loadingTitle, TweenInfo.new(LOAD_FADE), { TextTransparency = 1 }):Play()
+	TweenService:Create(loadingSubtitle, TweenInfo.new(LOAD_FADE), { TextTransparency = 1 }):Play()
+	TweenService:Create(loadingCredits, TweenInfo.new(LOAD_FADE), { TextTransparency = 1 }):Play()
+	TweenService:Create(loadingBar, TweenInfo.new(LOAD_FADE), { BackgroundTransparency = 1 }):Play()
+	TweenService:Create(loadingFill, TweenInfo.new(LOAD_FADE), { BackgroundTransparency = 1 }):Play()
+
+	task.wait(LOAD_FADE + 0.2)
+	loading:Destroy()
+end)
+
+----------------------------------------------------------------
+-- Toggle button (top-right, says Open / Close, draggable)
+----------------------------------------------------------------
+
+local toggleButton = make("TextButton", {
+	Name = "ToggleButton",
+	Text = "Open",
+	TextColor3 = ACCENT,
+	TextSize = 16,
+	Font = Enum.Font.GothamBold,
+	Size = UDim2.fromOffset(96, 44),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -safeInset(), 0, safeInset()),
+	BackgroundColor3 = PANEL,
+	BackgroundTransparency = 0.15,
+	AutoButtonColor = false,
+	ZIndex = 60,
+}, gui)
+corner(toggleButton, 12)
+stroke(toggleButton, ACCENT, 0.35, 1)
+
+local toggleDrag = makeDraggable(toggleButton, toggleButton)
+
+----------------------------------------------------------------
+-- Main panel (transparent, with clipped falling potatoes)
+----------------------------------------------------------------
+
+local panel = make("Frame", {
+	Name = "MainMenu",
+	Visible = false,
+	BackgroundColor3 = BACK,
+	BackgroundTransparency = PANEL_BG_TRANSPARENCY,
+	Size = UDim2.fromOffset(PANEL_W, fullHeight()),
+	Position = UDim2.fromOffset(safeInset(), math.max(safeInset(), (viewport().Y - fullHeight()) / 2)),
+	ClipsDescendants = true,
+	ZIndex = 10,
+}, gui)
+corner(panel, 14)
+stroke(panel, ACCENT, 0.5, 1)
+
+local panelPotatoes = makeFallingPotatoes(panel, {
+	count = 14,
+	duration = 7,
+	sizeRange = { 16, 40 },
+	transparency = 0.45,
+})
+panelPotatoes.ZIndex = 11
+for _, child in ipairs(panelPotatoes:GetChildren()) do
+	if child:IsA("TextLabel") then
+		child.ZIndex = 11
+	end
+end
+
+local titleBar = make("Frame", {
+	Name = "TitleBar",
+	Size = UDim2.new(1, 0, 0, TITLE_H),
+	BackgroundColor3 = PANEL,
+	BackgroundTransparency = 0.2,
+	Active = true,
+	ZIndex = 20,
+}, panel)
+
+make("TextLabel", {
+	Text = "  POTATO GRAPHICS  ⠿",
+	TextColor3 = ACCENT,
+	TextSize = 17,
+	BackgroundTransparency = 1,
+	Size = UDim2.new(1, -110, 1, 0),
+	Position = UDim2.fromOffset(8, 0),
+	ZIndex = 21,
+}, titleBar)
+
+local minimise = make("TextButton", {
+	Text = "−",
+	Size = UDim2.fromOffset(42, 40),
+	Position = UDim2.new(1, -92, 0.5, -20),
+	TextSize = 22,
+	ZIndex = 21,
+}, titleBar)
+corner(minimise, 9)
+
+local close = make("TextButton", {
+	Text = "×",
+	Size = UDim2.fromOffset(42, 40),
+	Position = UDim2.new(1, -46, 0.5, -20),
+	BackgroundColor3 = Color3.fromRGB(110, 43, 43),
+	TextSize = 21,
+	ZIndex = 21,
+}, titleBar)
+corner(close, 9)
+
+local panelDrag = makeDraggable(titleBar, panel)
+
+local body = make("Frame", {
+	Name = "Body",
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(0, TITLE_H),
+	Size = UDim2.new(1, 0, 1, -TITLE_H),
+	ZIndex = 20,
+}, panel)
+
+local result = make("TextLabel", {
+	Text = "Ready.",
+	TextSize = 12,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	BackgroundColor3 = PANEL,
+	BackgroundTransparency = 0.25,
+	AnchorPoint = Vector2.new(0, 1),
+	Position = UDim2.new(0, 8, 1, -8),
+	Size = UDim2.new(1, -16, 0, FOOT_H),
+	ZIndex = 22,
+}, body)
+corner(result, 8)
+
+make("UIPadding", {
+	PaddingLeft = UDim.new(0, 8),
+	PaddingTop = UDim.new(0, 6),
+}, result)
+
+local function say(text)
+	result.Text = text
+end
+
+local tabBar = make("Frame", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(8, 6),
+	Size = UDim2.new(1, -16, 0, TAB_H),
+	ZIndex = 22,
+}, body)
+
+local TAB_NAMES = { "Home", "Custom", "Tools", "Network", "Info" }
+local pages, tabButtons, orders = {}, {}, {}
+
+local function newPage()
+	local frame = make("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, TAB_H + 12),
+		Size = UDim2.new(1, -16, 1, -(TAB_H + 12 + FOOT_H + 16)),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 4,
+		ScrollBarImageColor3 = ACCENT,
+		Visible = false,
+		ZIndex = 22,
+	}, body)
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 8)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = frame
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingBottom = UDim.new(0, 10)
+	pad.Parent = frame
+
+	orders[frame] = 0
+	return frame
+end
+
+local function showTab(name)
+	for tabName, page in pairs(pages) do
+		page.Visible = tabName == name
+	end
+
+	for tabName, button in pairs(tabButtons) do
+		local selected = tabName == name
+		setColor(button, selected and ACCENT or BUTTON)
+		button.TextColor3 = selected and BACK or TEXT
+	end
+end
+
+for _, name in ipairs(TAB_NAMES) do
+	pages[name] = newPage()
+
+	local button = make("TextButton", {
+		Name = name,
+		Text = name,
+		TextSize = 11,
+		Size = UDim2.new(1 / #TAB_NAMES, -4, 1, 0),
+		ZIndex = 23,
+	}, tabBar)
+
+	corner(button, 9)
+	tabButtons[name] = button
+	button.Activated:Connect(function()
+		showTab(name)
+	end)
+end
+
+local function row(page, class, text, height)
+	orders[page] += 1
+
+	local isLabel = class == "TextLabel"
+
+	local object = make(class, {
+		Text = text,
+		LayoutOrder = orders[page],
+		Size = UDim2.new(1, -5, 0, height or 44),
+		BackgroundColor3 = isLabel and BACK or BUTTON,
+		BackgroundTransparency = isLabel and 0.2 or 0.1,
+		TextXAlignment = isLabel and Enum.TextXAlignment.Left or Enum.TextXAlignment.Center,
+		TextSize = 14,
+		ZIndex = 24,
+	}, page)
+
+	if not isLabel then
+		corner(object, 9)
+		object:SetAttribute("BaseColor", BUTTON)
+
+		object.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch
+				or input.UserInputType == Enum.UserInputType.MouseButton1 then
+				TweenService:Create(object, TweenInfo.new(0.12), { BackgroundColor3 = HOVER }):Play()
+			end
+		end)
+
+		object.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch
+				or input.UserInputType == Enum.UserInputType.MouseButton1 then
+				TweenService:Create(object, TweenInfo.new(0.15), {
+					BackgroundColor3 = object:GetAttribute("BaseColor") or BUTTON,
+				}):Play()
+			end
+		end)
+	end
+
+	return object
+end
+
+local function header(page, text)
+	local label = row(page, "TextLabel", "  " .. text, 26)
+	label.TextColor3 = ACCENT
+	label.TextSize = 13
+	return label
+end
+
+----------------------------------------------------------------
+-- Home tab
+----------------------------------------------------------------
+
+local home = pages.Home
+
+header(home, "LIVE")
+local live = row(home, "TextLabel", "  FPS: -- | Memory: -- MB", 32)
+local pingLabel = row(home, "TextLabel", "  Ping: -- ms", 32)
+
+orders[home] += 1
+local graph = make("Frame", {
+	BackgroundColor3 = BACK,
+	BackgroundTransparency = 0.2,
+	LayoutOrder = orders[home],
+	Size = UDim2.new(1, -5, 0, 70),
+	ClipsDescendants = true,
+	ZIndex = 24,
+}, home)
+corner(graph, 9)
+
+local bars = {}
+for i = 1, GRAPH_N do
+	bars[i] = make("Frame", {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new((i - 1) / GRAPH_N, 0, 1, -2),
+		Size = UDim2.new(1 / GRAPH_N, -1, 0, 2),
+		BackgroundColor3 = GOOD,
+		BorderSizePixel = 0,
+		ZIndex = 25,
+	}, graph)
+end
+
+local history = {}
+
+local function drawGraph()
+	local peak = 60
+	for _, value in ipairs(history) do
+		peak = math.max(peak, value)
+	end
+
+	for i = 1, GRAPH_N do
+		local value = history[i - (GRAPH_N - #history)]
+		local bar = bars[i]
+
+		if value then
+			bar.Size = UDim2.new(1 / GRAPH_N, -1, 0, math.max(2, value / peak * 62))
+			bar.BackgroundColor3 = value >= 50 and GOOD or (value >= 30 and ACCENT or BAD)
+		else
+			bar.Size = UDim2.new(1 / GRAPH_N, -1, 0, 2)
+			bar.BackgroundColor3 = BUTTON
+		end
+	end
+end
+
+local status = row(home, "TextLabel", "  Active preset: None", 32)
+
+header(home, "PRESETS")
+
+local presetButtons = {}
+for _, name in ipairs(ORDER) do
+	local button = row(home, "TextButton", name, 46)
+	button.Name = name
+	presetButtons[name] = button
+end
+
+local autoButton = row(home, "TextButton", "★ Auto-Pick Best Preset", 48)
+autoButton.TextColor3 = ACCENT
+
+----------------------------------------------------------------
+-- Custom tab
+----------------------------------------------------------------
+
+local customPage = pages.Custom
+header(customPage, "TAP TO CHANGE - APPLIES INSTANTLY")
+
+local toggleButtons = {}
+for _, entry in ipairs(TOGGLES) do
+	toggleButtons[entry[1]] = row(customPage, "TextButton", "", 42)
+end
+
+local particleButton = row(customPage, "TextButton", "", 42)
+local qualityButton = row(customPage, "TextButton", "", 42)
+
+----------------------------------------------------------------
+-- Tools tab
+----------------------------------------------------------------
+
+local tools = pages.Tools
+header(tools, "TOOLS")
+
+local testButton = row(tools, "TextButton", "Run FPS Benchmark", 46)
+local restoreButton = row(tools, "TextButton", "↺ Restore Original Graphics", 46)
+restoreButton.TextColor3 = ACCENT
+
+header(tools, "SETTINGS")
+
+local targetButton = row(tools, "TextButton", "", 42)
+local capButton = canCap and row(tools, "TextButton", "", 42) or nil
+local autostartButton = row(tools, "TextButton", "", 42)
+
+local saveNote = row(tools, "TextLabel", canSave
+	and "  Settings save automatically."
+	or "  Saving is not available here, so settings reset each run.", 48)
+saveNote.TextWrapped = true
+saveNote.TextSize = 12
+
+----------------------------------------------------------------
+-- Network tab
+----------------------------------------------------------------
+
+local net = pages.Network
+header(net, "NETWORK MONITOR")
+
+local NET_OFF = Color3.fromRGB(35, 75, 105)
+local NET_ON  = Color3.fromRGB(35, 115, 75)
+
+local internetEnabled = false
+local pingSum, pingCount, pingMax = 0, 0, 0
+
+local internetButton = row(net, "TextButton", "📶 MONITOR: OFF", 48)
+setColor(internetButton, NET_OFF)
+
+local internetStatus = row(net, "TextLabel", "  Monitor disabled.", 100)
+internetStatus.TextWrapped = true
+internetStatus.TextYAlignment = Enum.TextYAlignment.Top
+
+local netNote = row(net, "TextLabel",
+	"  A script can't speed up your real connection. This only measures it.", 52)
+netNote.TextWrapped = true
+netNote.TextSize = 12
+
+internetButton.Activated:Connect(function()
+	internetEnabled = not internetEnabled
+	pingSum, pingCount, pingMax = 0, 0, 0
+
+	setColor(internetButton, internetEnabled and NET_ON or NET_OFF)
+	internetButton.Text = internetEnabled and "📶 MONITOR: ON" or "📶 MONITOR: OFF"
+
+	if not internetEnabled then
+		internetStatus.Text = "  Monitor disabled."
+	end
+end)
+
+----------------------------------------------------------------
+-- Info tab
+----------------------------------------------------------------
+
+local info = pages.Info
+header(info, "WHAT THIS SCRIPT DOES  (v" .. VERSION .. ")")
+
+local about = row(info, "TextLabel",
+	"  Potato Graphics lowers visual quality to raise your FPS. It only changes "
+	.. "your own screen - nothing changes for other players.\n\n"
+	.. "  • Home: one-tap presets, Auto-Pick, live FPS graph\n"
+	.. "  • Custom: switch each effect on or off\n"
+	.. "  • Tools: benchmark, restore, FPS cap, saved settings\n"
+	.. "  • Network: shows your ping (it can't boost it)\n\n"
+	.. "\"Restore Original Graphics\" undoes every change. "
+	.. "Add the attribute PotatoIgnore to any object to exclude it.", 280)
+about.TextWrapped = true
+about.TextSize = 12
+about.TextYAlignment = Enum.TextYAlignment.Top
+
+header(info, "CREDITS")
+
+local credits = row(info, "TextLabel",
+	"  credits to rovmb on discord for making this script", 60)
+credits.TextWrapped = true
+credits.TextSize = 12
+credits.TextYAlignment = Enum.TextYAlignment.Top
+
+----------------------------------------------------------------
+-- Refresh + actions
+----------------------------------------------------------------
+
+local function refresh()
+	for name, button in pairs(presetButtons) do
+		local selected = name == activeName
+		setColor(button, selected and ACCENT or BUTTON)
+		button.TextColor3 = selected and BACK or TEXT
+	end
+
+	for _, entry in ipairs(TOGGLES) do
+		toggleButtons[entry[1]].Text = (custom[entry[1]] and "✓  " or "○  ") .. entry[2]
+	end
+
+	particleButton.Text = "Particles: " .. math.round(custom.particles * 100) .. "%"
+
+	qualityButton.Text = custom.quality == 0
+		and "Roblox quality: unchanged"
+		or ("Roblox quality: Level " .. custom.quality)
+
+	targetButton.Text = "Target FPS: " .. config.target
+	autostartButton.Text = (config.autostart and "✓  " or "○  ") .. "Re-apply last preset on launch"
+
+	if capButton then
+		capButton.Text = "FPS cap: " .. (config.cap == 0 and "unlimited" or config.cap)
+	end
+
+	status.Text = "  Active preset: " .. (activeName or "None")
+		.. (affected > 0 and (" (" .. affected .. " objects)") or "")
+end
+
+local function choose(name)
+	if testing then return end
+
+	if name and PRESETS[name] then
+		for key, value in pairs(PRESETS[name]) do
+			custom[key] = value
+		end
+	end
+
+	config.preset = name or false
+	saveConfig()
+
+	task.spawn(function()
+		if name then
+			say("Applying " .. name .. "...")
+			apply(name)
+			say(name .. " applied to " .. affected .. " objects.")
+		else
+			restore()
+			say("Original graphics restored.")
+		end
+
+		refresh()
+	end)
+end
+
+for _, name in ipairs(ORDER) do
+	presetButtons[name].Activated:Connect(function()
+		choose(name)
+	end)
+end
+
+for _, entry in ipairs(TOGGLES) do
+	toggleButtons[entry[1]].Activated:Connect(function()
+		if testing then return end
+		custom[entry[1]] = not custom[entry[1]]
+		choose("Custom")
+	end)
+end
+
+local function cycle(steps, current)
+	for i, value in ipairs(steps) do
+		if value == current then
+			return steps[i % #steps + 1]
+		end
+	end
+	return steps[1]
+end
+
+particleButton.Activated:Connect(function()
+	if testing then return end
+	custom.particles = cycle(PARTICLE_STEPS, custom.particles)
+	choose("Custom")
+end)
+
+qualityButton.Activated:Connect(function()
+	if testing then return end
+	custom.quality = cycle(QUALITY_STEPS, custom.quality)
+	choose("Custom")
+end)
+
+restoreButton.Activated:Connect(function()
+	choose(nil)
+end)
+
+targetButton.Activated:Connect(function()
+	config.target = cycle(TARGET_STEPS, config.target)
+	saveConfig()
+	refresh()
+end)
+
+if capButton then
+	capButton.Activated:Connect(function()
+		config.cap = cycle(CAP_STEPS, config.cap)
+		pcall(setfpscap, config.cap)
+		saveConfig()
+		refresh()
+	end)
+end
+
+autostartButton.Activated:Connect(function()
+	config.autostart = not config.autostart
+	saveConfig()
+	refresh()
+end)
+
+testButton.Activated:Connect(function()
+	if testing then return end
+	testing = true
+
+	local name = activeName or "Potato"
+
+	task.spawn(function()
+		local ok, message = pcall(function()
+			restore()
+			refresh()
+
+			say("Measuring original graphics...")
+			task.wait(3)
+			local before, beforeLow = measure(TEST_SECONDS)
+
+			say("Applying " .. name .. "...")
+			apply(name)
+			refresh()
+			task.wait(3)
+
+			say("Measuring optimised graphics...")
+			local after, afterLow = measure(TEST_SECONDS)
+
+			return string.format(
+				"%s: %.0f → %.0f FPS (%+.0f)\n1%% low: %.0f → %.0f",
+				name, before, after, after - before, beforeLow, afterLow
+			)
+		end)
+
+		say(ok and message or ("Benchmark failed: " .. tostring(message)))
+		refresh()
+		testing = false
+	end)
+end)
+
+autoButton.Activated:Connect(function()
+	if testing then return end
+	testing = true
+
+	task.spawn(function()
+		local ok, message = pcall(function()
+			restore()
+			refresh()
+
+			say("Auto-pick: measuring original graphics...")
+			task.wait(2)
+
+			local fps = measure(4)
+
+			if fps >= config.target then
+				return string.format(
+					"Already at %.0f FPS (target %d). No changes needed.",
+					fps, config.target
+				)
+			end
+
+			local best, bestFps = nil, 0
+
+			for _, name in ipairs(AUTO_ORDER) do
+				say("Auto-pick: trying " .. name .. "...")
+				apply(name)
+				refresh()
+				task.wait(2)
+
+				fps = measure(4)
+				best, bestFps = name, fps
+
+				if fps >= config.target then break end
+			end
+
+			for key, value in pairs(PRESETS[best]) do
+				custom[key] = value
+			end
+
+			config.preset = best
+			saveConfig()
+
+			return string.format(
+				"Kept %s at %.0f FPS (target %d)%s",
+				best, bestFps, config.target,
+				bestFps >= config.target and "." or " - heaviest preset, target not reached."
+			)
+		end)
+
+		say(ok and message or ("Auto-pick failed: " .. tostring(message)))
+		refresh()
+		testing = false
+	end)
+end)
+
+----------------------------------------------------------------
+-- Open / close / collapse
+----------------------------------------------------------------
+
+local collapsed = false
+local sizeTween = nil
+
+local function applySize(animate)
+	local target = UDim2.fromOffset(PANEL_W, collapsed and TITLE_H or fullHeight())
+
+	if sizeTween then
+		sizeTween:Cancel()
+		sizeTween = nil
+	end
+
+	if collapsed then
+		body.Visible = false
+	end
+
+	if animate then
+		local tween = TweenService:Create(
+			panel,
+			TweenInfo.new(0.2, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+			{ Size = target }
+		)
+		sizeTween = tween
+
+		tween.Completed:Connect(function()
+			body.Visible = not collapsed
+			reclamp(panel)
+		end)
+
+		tween:Play()
+	else
+		panel.Size = target
+		body.Visible = not collapsed
+		reclamp(panel)
+	end
+end
+
+local function setOpen(open)
+	panel.Visible = open
+	toggleButton.Text = open and "Close" or "Open"
+	panelPotatoes.Visible = open
+
+	if open then
+		if not collapsed then
+			panel.Size = UDim2.fromOffset(PANEL_W - 20, fullHeight() - 40)
+		end
+		applySize(true)
+	end
+end
+
+toggleButton.Activated:Connect(function()
+	if toggleDrag.moved then return end
+	setOpen(not panel.Visible)
+end)
+
+close.Activated:Connect(function()
+	setOpen(false)
+end)
+
+minimise.Activated:Connect(function()
+	collapsed = not collapsed
+	minimise.Text = collapsed and "+" or "−"
+	applySize(true)
+end)
+
+local camera = workspace.CurrentCamera
+if camera then
+	bind(camera:GetPropertyChangedSignal("ViewportSize"), function()
+		applySize(false)
+		reclamp(toggleButton)
+	end)
+end
+
+----------------------------------------------------------------
+-- Live stats
+----------------------------------------------------------------
+
+local function rate(ping)
+	if ping < 60 then return "Excellent" end
+	if ping < 120 then return "Good" end
+	if ping < 200 then return "Fair" end
+	return "Poor"
+end
+
+local frames, elapsed, tick = 0, 0, 0
+
+bind(RunService.RenderStepped, function(delta)
+	frames += 1
+	elapsed += delta
+
+	if elapsed < 0.25 then return end
+
+	local fps = frames / elapsed
+	frames, elapsed = 0, 0
+	tick += 1
+
+	table.insert(history, fps)
+	if #history > GRAPH_N then
+		table.remove(history, 1)
+	end
+
+	if not panel.Visible or collapsed then return end
+
+	if pages.Home.Visible then
+		drawGraph()
+	end
+
+	if tick % 2 == 0 then
+		local ok, memory = pcall(function()
+			return Stats:GetTotalMemoryUsageMb()
+		end)
+
+		live.Text = string.format(
+			"  FPS: %.0f | Memory: %s MB",
+			fps, ok and string.format("%.0f", memory) or "--"
+		)
+
+		local pingOK, ping = pcall(function()
+			return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+
+		pingLabel.Text = pingOK and string.format("  Ping: %.0f ms", ping) or "  Ping: unavailable"
+
+		if internetEnabled then
+			if pingOK then
+				pingSum += ping
+				pingCount += 1
+				pingMax = math.max(pingMax, ping)
+
+				internetStatus.Text = string.format(
+					"  Now: %.0f ms (%s)\n  Average: %.0f ms\n  Worst: %.0f ms",
+					ping, rate(ping), pingSum / pingCount, pingMax
+				)
+			else
+				internetStatus.Text = "  Ping unavailable right now."
+			end
+		end
+	end
+end)
+
+----------------------------------------------------------------
+-- Cleanup + start
+----------------------------------------------------------------
+
+local function disconnectAll()
+	for _, connection in ipairs(globalConnections) do
+		connection:Disconnect()
+	end
+	table.clear(globalConnections)
+end
+
+_G.PotatoGraphicsCleanup = function()
+	disconnectAll()
+	restore()
+	gui:Destroy()
+end
+
+gui.Destroying:Connect(function()
+	disconnectAll()
+	restore()
+end)
+
+showTab("Home")
+refresh()
+
+if canCap and config.cap ~= 0 then
+	pcall(setfpscap, config.cap)
+end
+
+if config.autostart and type(config.preset) == "string"
+	and (PRESETS[config.preset] or config.preset == "Custom") then
+	choose(config.preset)
+end
+
+print("[POTATO GRAPHICS v2.2] Loaded. Tap Open (top-right) to begin.")
